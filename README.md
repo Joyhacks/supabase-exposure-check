@@ -95,7 +95,7 @@ It looks for:
 - policies that trust `user_metadata`, which users can edit
 - `security definer` functions the API roles can call
 
-It checks grants as well as policies, so an open policy on a table nobody can reach isn't reported. `REVIEW` may be exactly what you intended. If you expose schemas other than `public`, add them at the top of the query.
+It checks grants as well as policies, so an open policy on a table nobody can reach isn't reported. If a restrictive policy narrows an open one, you get a `REVIEW` that names both. `REVIEW` may be exactly what you intended. If you expose schemas other than `public`, add them at the top of the query.
 
 Supabase's own Security Advisor covers more rules, so run that too. This query answers a narrower question: who can reach which table, and what can they do there?
 

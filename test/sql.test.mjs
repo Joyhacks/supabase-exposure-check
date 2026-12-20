@@ -159,6 +159,59 @@ test('security definer functions are for review, triggers are ignored', async ()
   assert.equal((await report(db))[0].severity, 'CLEAR');
 });
 
+test('a restrictive policy that narrows an open one is for review', async () => {
+  const db = await project(`alter table notes enable row level security; grant select on notes to authenticated;
+    create policy wide on notes for select to authenticated using (true);
+    create policy narrow on notes as restrictive for select to authenticated using (auth.uid() = user_id)`);
+  assert.equal(await as(db, 'authenticated', 'select * from notes', ALICE), 1);
+  const rows = await report(db);
+  assert.deepEqual(rows.map((r) => r.severity), ['REVIEW']);
+  assert.match(rows[0].problem, /wide.*restrictive policy narrow/);
+});
+
+test('a restrictive policy that narrows nothing changes nothing', async () => {
+  for (const policy of [
+    'for select to authenticated using (true)',
+    'for select to authenticated using (auth.uid() is not null)',
+    'for delete to authenticated using (auth.uid() = user_id)',
+    'for select to anon using (false)',
+  ]) {
+    const db = await project(`alter table notes enable row level security; grant select on notes to authenticated;
+      create policy wide on notes for select to authenticated using (true);
+      create policy extra on notes as restrictive ${policy}`);
+    assert.equal(await as(db, 'authenticated', 'select * from notes', ALICE), 2, policy);
+    assert.deepEqual((await report(db)).map((r) => r.severity), ['HIGH'], policy);
+  }
+});
+
+test('a restrictive policy that only stops visitors leaves signed-in users reported', async () => {
+  const db = await project(`alter table notes enable row level security; grant select on notes to anon, authenticated;
+    create policy wide on notes for select using (true);
+    create policy members on notes as restrictive for select using (auth.uid() is not null)`);
+  assert.equal(await as(db, 'anon', 'select * from notes'), 0);
+  assert.equal(await as(db, 'authenticated', 'select * from notes', ALICE), 2);
+  assert.deepEqual((await report(db)).map((r) => [r.severity, r.who]), [['HIGH', 'Any signed-in user']]);
+});
+
+test('a policy is only blamed on the roles it names', async () => {
+  const db = await project(`alter table notes enable row level security; grant select on notes to authenticated;
+    create policy p on notes for select to anon using (true)`);
+  assert.equal(await as(db, 'authenticated', 'select * from notes', ALICE), 0);
+  assert.deepEqual((await report(db)).map((r) => r.severity), ['CLEAR']);
+});
+
+test('a user_metadata policy nobody can use is not reported', async () => {
+  const rule = `using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'admin')`;
+  for (const sql of [
+    `create policy p on notes for select to authenticated ${rule}`,
+    `grant select on notes to authenticated; create policy p on notes for delete to authenticated ${rule}`,
+    `grant select on notes to authenticated; create policy p on notes for select to anon ${rule}`,
+  ]) {
+    const db = await project(`alter table notes enable row level security; ${sql}`);
+    assert.deepEqual((await report(db)).map((r) => r.severity), ['CLEAR'], sql);
+  }
+});
+
 test('odd names are quoted', async () => {
   const db = await project(`create table "Order Items" (id int); grant select on "Order Items" to anon`);
   assert.equal(find(await report(db), 'public."Order Items"').length, 1);

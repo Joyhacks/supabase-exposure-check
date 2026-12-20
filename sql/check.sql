@@ -52,41 +52,53 @@ verbs as (
   from access
 ),
 policies as (
+  -- One row for each policy, action and API role, where the role holds the matching grant
   select
-    p.*,
-    r.object,
+    p.policyname,
+    p.permissive = 'PERMISSIVE' as permissive,
+    coalesce(p.qual, '') || ' ' || coalesce(p.with_check, '') as source,
     r.oid,
+    r.object,
     v.action,
-    case when p.roles && array['public', 'anon']::name[] then 'anon' else 'authenticated' end as widest_role,
+    a.role,
     -- Inserts are judged by WITH CHECK. Everything else is judged by USING.
     regexp_replace(lower(case when v.action = 'insert' then coalesce(p.with_check, p.qual) else p.qual end), '\s+', ' ', 'g') as rule
   from pg_policies p
   join rels r on r.nspname = p.schemaname and r.relname = p.tablename
+  join access a on a.oid = r.oid and p.roles && array['public', a.role]::name[]
   cross join (values ('select'), ('insert'), ('update'), ('delete')) v (action)
-  where p.permissive = 'PERMISSIVE'
-    and r.rls_on
+  where r.rls_on
     and (p.cmd = 'ALL' or lower(p.cmd) = v.action)
-    and (p.roles && array['public', 'anon', 'authenticated']::name[])
+    and case v.action
+      when 'select' then a.can_select when 'insert' then a.can_insert
+      when 'update' then a.can_update else a.can_delete end
+),
+judged as (
+  select
+    *,
+    coalesce(rule = 'true' or (role = 'authenticated' and (
+      rule ~ '^\(*(\( ?select )?auth\.uid\(\)( as uid\))? is not null\)*$'
+      or rule ~ '^\(*(\( ?select )?auth\.role\(\)( as role\))? = ''authenticated''::text\)*$'
+    )), false) as lets_everyone_in
+  from policies
 ),
 open_policies as (
-  select
-    p.object,
-    p.policyname,
-    p.action,
-    case
-      when p.rule = 'true' and p.widest_role = 'anon' and case p.action
-        when 'select' then a.can_select when 'insert' then a.can_insert
-        when 'update' then a.can_update else a.can_delete end then 'anon'
-      when case p.action
-        when 'select' then s.can_select when 'insert' then s.can_insert
-        when 'update' then s.can_update else s.can_delete end then 'authenticated'
-    end as reachable_by
-  from policies p
-  left join access a on a.oid = p.oid and a.role = 'anon'
-  left join access s on s.oid = p.oid and s.role = 'authenticated'
-  where p.rule = 'true'
-    or p.rule ~ '^\(*(\( ?select )?auth\.uid\(\)( as uid\))? is not null\)*$'
-    or p.rule ~ '^\(*(\( ?select )?auth\.role\(\)( as role\))? = ''authenticated''::text\)*$'
+  -- The widest access each open policy gives. A restrictive policy can still narrow it.
+  select distinct on (o.oid, o.policyname, o.action)
+    o.object,
+    o.policyname,
+    o.action,
+    o.role as reachable_by,
+    n.narrowed_by
+  from judged o
+  cross join lateral (
+    select string_agg(quote_ident(x.policyname), ', ' order by x.policyname) as narrowed_by
+    from judged x
+    where x.oid = o.oid and x.action = o.action and x.role = o.role
+      and not x.permissive and not x.lets_everyone_in
+  ) n
+  where o.permissive and o.lets_everyone_in
+  order by o.oid, o.policyname, o.action, (n.narrowed_by is not null), o.role
 ),
 findings as (
   -- 1. No row level security, and a role can reach the table
@@ -125,8 +137,12 @@ findings as (
     g.rank,
     g.object,
     case when g.reachable_by = 'anon' then 'Anyone, without logging in' else 'Any signed-in user' end,
-    format('can %s any row, through the policy %s.', g.verbs, quote_ident(g.policyname)),
-    case when g.rank = 3
+    case when g.narrowed_by is null
+      then format('can %s any row, through the policy %s.', g.verbs, quote_ident(g.policyname))
+      else format('could %s any row through the policy %s, but the restrictive policy %s limits it.', g.verbs, quote_ident(g.policyname), g.narrowed_by) end,
+    case when g.narrowed_by is not null
+      then 'Check that the restrictive policy compares a user column with auth.uid(). An MFA check, for example, still lets every user in.'
+      when g.rank = 3
       then 'Fine for public content such as products or blog posts. Otherwise compare a user column with auth.uid().'
       else 'Compare a user column with auth.uid() in the policy.' end
   from (
@@ -134,18 +150,18 @@ findings as (
       o.object,
       o.policyname,
       o.reachable_by,
+      o.narrowed_by,
       o.rank,
       string_agg(o.verb, ', ' order by o.verb_order) as verbs
     from (
       select
         *,
-        case when reachable_by <> 'anon' then 2 when action = 'select' then 3 else 1 end as rank,
+        case when narrowed_by is not null then 3 when reachable_by <> 'anon' then 2 when action = 'select' then 3 else 1 end as rank,
         case action when 'select' then 'read' when 'insert' then 'add' when 'update' then 'change' else 'delete' end as verb,
         array_position(array['select', 'insert', 'update', 'delete'], action) as verb_order
       from open_policies
-      where reachable_by is not null
     ) o
-    group by o.object, o.policyname, o.reachable_by, o.rank
+    group by o.object, o.policyname, o.reachable_by, o.narrowed_by, o.rank
   ) g
 
   union all
@@ -157,7 +173,7 @@ findings as (
     format('can edit the value that the policy %s trusts. Users can change their own user_metadata.', quote_ident(p.policyname)),
     'Move the role or tenant to app_metadata, or to a table users cannot write to.'
   from policies p
-  where coalesce(p.qual, '') || coalesce(p.with_check, '') ~* 'user_metadata'
+  where p.permissive and p.role = 'authenticated' and p.source ~* 'user_metadata'
 
   union all
   -- 5. Functions that run with their owner's rights
