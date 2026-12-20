@@ -72,22 +72,56 @@ supabase-exposure-check --supabase-url https://<ref>.supabase.co --key <anon key
   --timeout N      seconds per request, default 15
 ```
 
-Node 18 or newer, no dependencies.
+Node 18 or newer. The CLI has no dependencies.
+
+## Check from the inside
+
+If it's your own project, also run [`sql/check.sql`](sql/check.sql). Paste it into the SQL editor in the Supabase dashboard. It covers what a scan from outside can't see, such as one customer reading another customer's rows.
+
+| severity | object | who | problem |
+| --- | --- | --- | --- |
+| CRITICAL | public.profiles | Anyone, without logging in | can read, change any row. Row level security is off. |
+| HIGH | public.invoices | Any signed-in user | can read any row, through the policy "Enable read for users". |
+| REVIEW | public.products | Anyone, without logging in | can read any row, through the policy products_public. |
+
+A fifth column says what to do about each one. The query reads the database catalog. It changes nothing and never selects from your tables.
+
+It looks for:
+
+- tables the API roles can reach with row level security off
+- policies that let everyone through: `true`, `auth.uid() is not null`, `auth.role() = 'authenticated'`
+- views that run as their owner and skip the policies on the tables behind them
+- materialized views and foreign tables, which row level security doesn't cover
+- policies that trust `user_metadata`, which users can edit
+- `security definer` functions the API roles can call
+
+It checks grants as well as policies, so an open policy on a table nobody can reach isn't reported. `REVIEW` may be exactly what you intended. If you expose schemas other than `public`, add them at the top of the query.
+
+Supabase's own Security Advisor covers more rules, so run that too. This query answers a narrower question: who can reach which table, and what can they do there?
 
 ## Limitations
 
-It only sees what an anonymous visitor can reach. It won't find a logged-in user reading another user's rows, an Edge Function missing an auth check, or tables the frontend never references (unless the REST schema is exposed, in which case it lists them too). "Returns nothing" can also mean the table is empty, so re-run after real data lands.
+The site scan only sees what an anonymous visitor can reach. It won't find a logged-in user reading another user's rows (run the SQL check below for that), an Edge Function missing an auth check, or tables the frontend never references (unless the REST schema is exposed, in which case it lists them too). "Returns nothing" can also mean the table is empty, so re-run after real data lands.
 
-A clean result means nothing is open to strangers. It isn't a security review.
+The SQL check recognises the common ways of letting everyone in. It can't tell that a policy compares the wrong column.
+
+A clean result from either one isn't a security review. Finish with two accounts: sign in as the second and try to open a record that belongs to the first.
 
 ## Development
 
 ```bash
-node --test test/*.test.mjs
+npm install
+npm test
 ```
 
-The tests run the CLI against a fake network (`test/cli.test.mjs`) and check that it never sends a leaked key, never issues anything but `HEAD` against tables, and never prints a full key.
+The CLI tests use a fake network (`test/cli.test.mjs`) and check that the tool never sends a leaked key, never issues anything but `HEAD` against tables, and never prints a full key. The SQL tests build small databases in [PGlite](https://pglite.dev), run the query, then act as each role and try the access it describes.
+
+## Fixing what it finds
+
+- [How to lock down a public table](https://adeolaforgehq.com/guides/supabase-table-public-check-and-lock-down/)
+- [Permission denied for table, and the right grants](https://adeolaforgehq.com/guides/supabase-42501-permission-denied-for-table/)
+- [What to do if your service role key is exposed](https://adeolaforgehq.com/guides/service-role-key-exposed-what-to-do/)
 
 ## License
 
-MIT. Written by [Adeola Ilori](https://github.com/Joyhacks). See also [secret-guard](https://github.com/Joyhacks/secret-guard), which catches these keys before they reach the frontend.
+MIT. Written by [Adeola Ilori](https://adeolaforgehq.com/about/) at [Adeola Forge](https://adeolaforgehq.com/). See also [secret-guard](https://github.com/Joyhacks/secret-guard), which catches these keys before they reach the frontend.
