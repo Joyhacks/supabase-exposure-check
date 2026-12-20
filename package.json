@@ -19,5 +19,9 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Joyhacks/supabase-exposure-check.git"
+  },
+  "homepage": "https://github.com/Joyhacks/supabase-exposure-check#readme",
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3"
   }
 }
